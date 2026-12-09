@@ -2,7 +2,7 @@
 // Bounded lock-free single-producer / single-consumer ring buffer.
 //
 // Used to hand Commands from the network thread to the matching thread (and
-// Events back) without a mutex. Key ideas, each worth explaining in an interview:
+// Events back) without a mutex. Design notes:
 //
 //  1. Exactly one writer per index: the producer owns `tail_`, the consumer
 //     owns `head_`. No CAS loops are needed, only acquire/release ordering.

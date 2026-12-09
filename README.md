@@ -9,10 +9,10 @@ A single-threaded, deterministic matching engine for **limit, market, IOC and FO
 | Throughput | **5.3 – 8.0 M commands/sec** |
 | Latency per command, p50 / p99 / p99.9 | **~150 ns / ~0.85 µs / ~1.4 µs** |
 | Add + cancel (Google Benchmark) | 68 ns per pair → ~30 M ops/sec |
-| SPSC ring push + pop | 7.9 ns |
+| SPSC ring push + pop (single-thread micro-benchmark) | 7.9 ns |
 | Tests | **157 GoogleTest cases** (incl. 51 differential-fuzz runs), clean under ASan + UBSan |
 
-<sub>Measured on a shared 2-vCPU Intel Xeon @ 2.10 GHz cloud VM, GCC 13, `-O3`, no CPU pinning. Your laptop will very likely be faster. Re-run `orderflow_latency` and **put your own numbers here**.</sub>
+<sub>Measured on a shared 2-vCPU Intel Xeon @ 2.10 GHz cloud VM, GCC 13, `-O3`, no CPU pinning. About a third of the replayed commands are rejected (mostly cancels of already-filled orders), which matches real order flow. Every CI run re-measures these on a GitHub runner and uploads the results as the `benchmark-results` artifact.</sub>
 
 ---
 
@@ -26,9 +26,8 @@ A single-threaded, deterministic matching engine for **limit, market, IOC and FO
 7. [Testing strategy](#7-testing-strategy)
 8. [Benchmarks](#8-benchmarks)
 9. [Project layout](#9-project-layout)
-10. [Build it yourself: a step-by-step roadmap](#10-build-it-yourself-a-step-by-step-roadmap)
-11. [Interview questions you should be able to answer](#11-interview-questions-you-should-be-able-to-answer)
-12. [Extensions](#12-extensions-ideas-for-v2)
+10. [Deployment](#10-deployment)
+11. [Extensions](#11-extensions-ideas-for-v2)
 
 ---
 
@@ -166,7 +165,7 @@ bids_: std::map<Price, PriceLevel, std::greater<>>      asks_: std::map<Price, P
 
 **Why intrusive lists?** The `prev`/`next` pointers live *inside* `Order`, so no separate list node is allocated. Given an `Order*` from the hash index, unlinking needs no search at all.
 
-**Why `std::map` and not an array indexed by price?** A flat array (`levels[price - min_price]`) is faster, but it needs a bounded price band and a way to scan for the next non-empty level. `std::map` is simpler and correct for any price. This trade-off comes up in interviews, so see [Extensions](#12-extensions-ideas-for-v2).
+**Why `std::map` and not an array indexed by price?** A flat array (`levels[price - min_price]`) is faster, but it needs a bounded price band and a way to scan for the next non-empty level. `std::map` is simpler and correct for any price; the flat array is the planned next step (see [Extensions](#11-extensions-ideas-for-v2)).
 
 ### 5.2 Memory: `ObjectPool<Order>`
 Every `Order` slot is allocated once at startup. Free slots form a singly linked list threaded *through the unused slots themselves*, so the free list costs zero extra memory. `acquire` and `release` are each one pointer swap. This removes `malloc` from the matching path, along with its unpredictable latency (locks, page faults). The engine also calls `reserve()` on the hash index up front, so a rehash never happens mid-session.
@@ -308,51 +307,47 @@ OrderFlow/
 ├── bench/                   # bench_engine.cpp (Google Benchmark), latency_bench.cpp
 ├── scripts/demo.sh
 ├── Dockerfile, docker-compose.yml
-└── .github/workflows/ci.yml # gcc + clang, sanitizers, benchmarks, docker
+└── .github/workflows/ci.yml # gcc + clang, sanitizers, benchmarks, docker, GHCR publish
 ```
 
 ---
 
-## 10. Build it yourself: a step-by-step roadmap
+## 10. Deployment
 
-This code is a complete reference. You will learn far more, and interview far better, by **rebuilding it in this order and committing after each phase.** Each phase ends in something you can run.
+The server speaks a raw 32-byte binary protocol over TCP, so it needs a host that exposes a plain TCP port (a small VM), not an HTTP-only platform.
 
-| Phase | Build | Files | Done when |
-|---|---|---|---|
-| **1. Types** (½ day) | `Command`, `Event`, enums. Make them 32-byte PODs and add `static_assert`s on size. | `types.hpp` | it compiles; you can explain why prices are integers |
-| **2. Naive engine** (1 day) | Write `ReferenceEngine` *first*: a vector and linear scans. Implement all the rules in section 4. | `tests/reference_book.hpp`, `test_helpers.hpp` | hand-written tests for each rule pass |
-| **3. Real book** (2 days) | `std::map` levels, intrusive FIFO, hash index, `add`/`match`/`cancel`. Use `new`/`delete` for now. | `order_book.*`, `matching_engine.*` | the same tests pass against the real engine |
-| **4. Differential fuzz** (½ day) | Random commands into both engines, assert identical events after each one. Then break your book on purpose and watch the fuzzer catch it. | `test_fuzz.cpp` | 50 seeds green |
-| **5. Object pool** (½ day) | Replace `new`/`delete`. Pre-reserve the index. | `object_pool.hpp` | the pool tests and fuzz still pass |
-| **6. Benchmarks** (1 day) | Workload generator, `orderflow_latency`, Google Benchmark. Record numbers **before and after** phase 5, because that before/after comparison is a strong interview story. | `workload.hpp`, `bench/` | you have a table of p50/p99 |
-| **7. Journal + replay** (½ day) | Append commands, replay, hash events. | `journal.*`, `tools/replay.cpp` | two replays print the same hash |
-| **8. SPSC ring** (1 day) | Start with a mutex queue, then make it lock-free. Write the 2-thread stress test. | `spsc_ring.hpp` | stress test passes under ASan |
-| **9. TCP gateway** (2 days) | `poll()` loop, framing, two threads, self-pipe wakeup, ownership map. | `gateway/`, `tools/client.cpp` | the `GatewayTest` suite passes and the client prints RTT |
-| **10. Ship it** (½ day) | CMake options, Dockerfile, CI, README with *your* measured numbers. | root files | CI badge is green |
+**Image.** Every push to `main` that passes the test matrix publishes `ghcr.io/nasarwaljatin/orderflow:latest` (and `:<commit-sha>`) to GitHub Container Registry. The image build itself runs the full test suite, so a published image has always passed it.
 
-**Rules for yourself:**
-1. Never paste a number into your resume that you didn't measure. Use the numbers `orderflow_latency` prints on your machine.
-2. Be able to draw section 3 and section 5.1 on a whiteboard from memory.
-3. Run tests under `-DORDERFLOW_SANITIZE=ON` at least once per phase.
+**Run it on a VM** (EC2, GCP, Oracle Cloud, any Linux box with Docker):
+```bash
+docker run -d --name orderflow --restart unless-stopped -p 9000:9000 \
+  -v orderflow-data:/home/orderflow \
+  ghcr.io/nasarwaljatin/orderflow:latest \
+  --port 9000 --symbols 4 --journal /home/orderflow/orders.ofj
+```
+The protocol has no authentication, so open port 9000 only to your own IP in the firewall / security group.
 
----
+**Drive it from your machine:**
+```bash
+docker run --rm --entrypoint orderflow_client ghcr.io/nasarwaljatin/orderflow:latest \
+  --host <vm-ip> --port 9000 --orders 200000 --window 64
+```
 
-## 11. Interview questions you should be able to answer
+**Benchmark on the VM** (pin to one core to cut scheduler noise):
+```bash
+docker run --rm --cpuset-cpus 1 --entrypoint orderflow_latency ghcr.io/nasarwaljatin/orderflow:latest --orders 10000000
+```
 
-* Why must trades execute at the maker's price? What would break if they executed at the taker's?
-* Walk through a FOK order that would only partially fill. Why do we pre-check instead of matching and then rolling back?
-* What is the time complexity of a cancel? Why do we need both the hash map *and* intrusive pointers?
-* Why does `std::map` give us the best bid in O(1)? When would you switch to an array of price levels?
-* What does `memory_order_release` on `tail_` guarantee? What could go wrong with `relaxed`?
-* What is false sharing, and how did you avoid it? How would you prove it matters? (Remove the `alignas` and benchmark.)
-* Why is the engine single-threaded? How would you scale to 1,000 symbols? (Shard symbols across engine threads, one ring per shard.)
-* Why does p99.9 matter more than the mean in trading?
-* How does the journal give you crash recovery? What is missing for exactly-once semantics? (fsync policy, sequence numbers, snapshots.)
-* Where does the 25 µs TCP round trip go, if matching takes 0.2 µs?
+**Replay the journal** after stopping the server:
+```bash
+docker stop orderflow
+docker run --rm -v orderflow-data:/home/orderflow --entrypoint orderflow_replay \
+  ghcr.io/nasarwaljatin/orderflow:latest /home/orderflow/orders.ofj
+```
 
 ---
 
-## 12. Extensions (ideas for v2)
+## 11. Extensions (ideas for v2)
 * **Flat price-level array**: replace `std::map` with `levels[price - base]` plus a best-price cursor. This gives true O(1) adds and is the most common next step in real engines.
 * **Market-data feed**: publish top-of-book or L2 depth updates over UDP multicast.
 * **Order modify** (cancel/replace), keeping or losing queue priority by exchange rules.
