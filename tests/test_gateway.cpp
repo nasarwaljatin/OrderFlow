@@ -6,7 +6,10 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <cerrno>
+#include <chrono>
 #include <cstring>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -18,8 +21,11 @@ namespace {
 
 class TcpClient {
 public:
-    explicit TcpClient(std::uint16_t port) {
+    // rcvbuf > 0 shrinks the socket's receive buffer, so the server's
+    // write buffer fills sooner when this client doesn't read.
+    explicit TcpClient(std::uint16_t port, int rcvbuf = 0) {
         fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (rcvbuf > 0) ::setsockopt(fd_, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
         sockaddr_in a{};
         a.sin_family = AF_INET;
         a.sin_port = htons(port);
@@ -47,6 +53,19 @@ public:
 
     // Unblocks a send_all() stuck on a server that stopped reading.
     void shutdown() { ::shutdown(fd_, SHUT_RDWR); }
+
+    // Reads and discards everything until the server closes the connection.
+    // Returns false if it is still open after timeout_ms without data.
+    bool drain_until_closed(int timeout_ms = 3000) {
+        char tmp[64 * 1024];
+        for (;;) {
+            pollfd p{fd_, POLLIN, 0};
+            if (::poll(&p, 1, timeout_ms) <= 0) return false;
+            const ssize_t got = ::recv(fd_, tmp, sizeof tmp, 0);
+            if (got == 0) return true;                             // orderly close
+            if (got < 0) return errno != EAGAIN && errno != EINTR;  // reset
+        }
+    }
 
     // Reads exactly `n` events (or fewer on timeout).
     std::vector<Event> read(std::size_t n, int timeout_ms = 2000) {
@@ -212,4 +231,118 @@ TEST(GatewayBackpressure, BurstLargerThanBothRingsDoesNotStall) {
         ASSERT_EQ(cxl.reason, Reason::IocRemainder);
         ASSERT_EQ(cxl.id, i + 1);
     }
+}
+
+TEST(GatewayConfigValidation, RejectsOutOfRangeSettings) {
+    // Builds (but doesn't start) a gateway from a valid base config plus one change.
+    const auto build = [](auto change) {
+        GatewayConfig cfg;
+        cfg.port = 0;
+        cfg.max_orders = 16;
+        change(cfg);
+        Gateway gw(cfg);
+    };
+    EXPECT_THROW(build([](GatewayConfig& c) { c.ring_capacity = 1000; }), std::invalid_argument);
+    EXPECT_THROW(build([](GatewayConfig& c) { c.ring_capacity = 1; }), std::invalid_argument);
+    EXPECT_THROW(build([](GatewayConfig& c) { c.num_symbols = 0; }), std::invalid_argument);
+    EXPECT_THROW(build([](GatewayConfig& c) { c.num_symbols = 65537; }), std::invalid_argument);
+    EXPECT_THROW(build([](GatewayConfig& c) { c.max_orders = 0; }), std::invalid_argument);
+    EXPECT_THROW(build([](GatewayConfig& c) { c.max_write_buffer = 1024; }), std::invalid_argument);
+
+    EXPECT_NO_THROW(build([](GatewayConfig& c) { c.num_symbols = 65536; }));
+    EXPECT_NO_THROW(build([](GatewayConfig& c) { c.ring_capacity = 2; }));
+}
+
+// A client that pipelines a large burst and doesn't read must be slowed down
+// (the gateway stops reading its commands) rather than disconnected. The
+// burst's replies (~9.6 MB) far exceed the 1 MiB write limit plus the kernel's
+// socket buffers, so without the read pause this client would be dropped.
+TEST(GatewayBackpressure, ClientThatReadsLateIsSlowedNotDropped) {
+    GatewayConfig cfg;
+    cfg.port = 0;
+    cfg.num_symbols = 1;
+    cfg.max_orders = 1024;
+    cfg.ring_capacity = 64;
+    cfg.max_write_buffer = 1u << 20;
+    Gateway gw(cfg);
+    gw.start();
+
+    constexpr std::size_t kN = 150'000;  // IOC on an empty book: 2 events each
+    std::vector<Command> burst;
+    burst.reserve(kN);
+    for (std::size_t i = 0; i < kN; ++i)
+        burst.push_back(Command::new_order(0, i + 1, Side::Buy, OrderType::IOC, 100, 1));
+
+    TcpClient c(gw.port(), 4096);
+    ASSERT_TRUE(c.connected());
+    bool sent_ok = false;
+    std::thread sender([&] { sent_ok = c.send_all(burst.data(), burst.size() * sizeof(Command)); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));  // don't read yet
+
+    const auto ev = c.read(2 * kN);
+    c.shutdown();
+    sender.join();
+    gw.stop();
+
+    EXPECT_TRUE(sent_ok);
+    EXPECT_EQ(gw.stats().slow_consumer_disconnects.load(), 0u);
+    ASSERT_EQ(ev.size(), 2 * kN);
+    for (std::size_t i = 0; i < kN; ++i) {
+        ASSERT_EQ(ev[2 * i].type, EventType::Accepted);
+        ASSERT_EQ(ev[2 * i].id, i + 1);
+        ASSERT_EQ(ev[2 * i + 1].type, EventType::Cancelled);
+        ASSERT_EQ(ev[2 * i + 1].id, i + 1);
+    }
+}
+
+// Fills on a client's resting orders are caused by other clients, so the
+// gateway can't slow them down. A maker that stops reading while ~9.6 MB of
+// fills pile up must be disconnected, and the taker must be unaffected.
+TEST(GatewayBackpressure, SlowConsumerIsDisconnected) {
+    GatewayConfig cfg;
+    cfg.port = 0;
+    cfg.num_symbols = 1;
+    cfg.max_orders = 1u << 19;
+    cfg.ring_capacity = 1024;
+    cfg.max_write_buffer = 1u << 20;
+    Gateway gw(cfg);
+    gw.start();
+
+    constexpr std::size_t kMakerOrders = 300'000;
+    constexpr std::size_t kTakerQty = 1'000;
+    constexpr std::size_t kRounds = kMakerOrders / kTakerQty;
+
+    // 1. The maker rests 300k one-lot asks, reading every acknowledgement.
+    TcpClient maker(gw.port(), 4096);
+    ASSERT_TRUE(maker.connected());
+    std::vector<Command> asks;
+    asks.reserve(kMakerOrders);
+    for (std::size_t i = 0; i < kMakerOrders; ++i)
+        asks.push_back(Command::limit(0, i + 1, Side::Sell, 100, 1));
+    bool maker_sent = false;
+    std::thread maker_sender(
+        [&] { maker_sent = maker.send_all(asks.data(), asks.size() * sizeof(Command)); });
+    const auto acks = maker.read(kMakerOrders);
+    maker_sender.join();
+    ASSERT_TRUE(maker_sent);
+    ASSERT_EQ(acks.size(), kMakerOrders);
+
+    // 2. The maker stops reading. The taker lifts every ask, 1,000 at a time,
+    //    reading its own Accepted + 1,000 Trades after each order.
+    TcpClient taker(gw.port());
+    ASSERT_TRUE(taker.connected());
+    for (std::size_t r = 0; r < kRounds; ++r) {
+        const OrderId id = kMakerOrders + 1 + r;
+        taker.send(Command::new_order(0, id, Side::Buy, OrderType::IOC, 100,
+                                      static_cast<Qty>(kTakerQty)));
+        const auto ev = taker.read(kTakerQty + 1);
+        ASSERT_EQ(ev.size(), kTakerQty + 1) << "taker starved in round " << r;
+        ASSERT_EQ(ev.front().type, EventType::Accepted);
+        ASSERT_EQ(ev.back().type, EventType::Trade);
+    }
+
+    // 3. The gateway dropped the maker, and only the maker.
+    EXPECT_EQ(gw.stats().slow_consumer_disconnects.load(), 1u);
+    EXPECT_TRUE(maker.drain_until_closed());
+    gw.stop();
 }

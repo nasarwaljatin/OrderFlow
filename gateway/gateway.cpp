@@ -85,6 +85,11 @@ private:
 // connection reaches it, the network thread stops reading from that socket, so
 // the kernel buffers fill and TCP flow control slows the client down.
 constexpr std::size_t kMaxReadBuffer = 64 * 1024;
+// Smallest allowed GatewayConfig::max_write_buffer. Room for a few thousand
+// events, so ordinary bursts never trip the slow-consumer check.
+constexpr std::size_t kMinWriteBuffer = 64 * 1024;
+// Bytes already sent from the front of a write buffer before it is compacted.
+constexpr std::size_t kCompactThreshold = 64 * 1024;
 constexpr std::size_t kNotPolled = static_cast<std::size_t>(-1);
 
 struct Connection {
@@ -99,16 +104,39 @@ struct Connection {
     [[nodiscard]] bool has_pending_commands() const noexcept {
         return rbuf.size() >= sizeof(Command);
     }
+    // Event bytes queued for this client but not yet accepted by the kernel.
+    [[nodiscard]] std::size_t unsent() const noexcept { return wbuf.size() - wpos; }
 };
+
+// Rejects configurations that would fail later in a less obvious way (a
+// throw from deep inside a constructor, or silently truncated symbol ids).
+const GatewayConfig& validated(const GatewayConfig& cfg) {
+    const auto fail = [](const std::string& msg) { throw std::invalid_argument(msg); };
+    const std::size_t ring = cfg.ring_capacity;
+    if (ring < 2 || (ring & (ring - 1)) != 0)
+        fail("ring capacity must be a power of two >= 2, got " + std::to_string(ring));
+    if (cfg.num_symbols == 0 || cfg.num_symbols > std::size_t{1} << 16)
+        fail("symbols must be between 1 and 65536, got " + std::to_string(cfg.num_symbols));
+    if (cfg.max_orders == 0) fail("max orders must be at least 1");
+    if (cfg.max_write_buffer < kMinWriteBuffer)
+        fail("max write buffer must be at least " + std::to_string(kMinWriteBuffer) +
+             " bytes, got " + std::to_string(cfg.max_write_buffer));
+    return cfg;
+}
 
 }  // namespace
 
 struct Gateway::Impl {
     explicit Impl(const GatewayConfig& cfg)
-        : inbound(cfg.ring_capacity), outbound(cfg.ring_capacity) {}
+        : inbound(cfg.ring_capacity),
+          outbound(cfg.ring_capacity),
+          max_write_buffer(cfg.max_write_buffer),
+          read_pause_threshold(cfg.max_write_buffer / 4) {}
 
     SpscRing<Inbound> inbound;
     SpscRing<Outbound> outbound;
+    const std::size_t max_write_buffer;
+    const std::size_t read_pause_threshold;
     int listen_fd{-1};
     int wake_pipe[2]{-1, -1};
 
@@ -116,7 +144,8 @@ struct Gateway::Impl {
     void engine_loop(std::atomic<bool>& running, GatewayStats& stats, const GatewayConfig& cfg);
 };
 
-Gateway::Gateway(GatewayConfig cfg) : impl_(std::make_unique<Impl>(cfg)), cfg_(std::move(cfg)) {}
+Gateway::Gateway(GatewayConfig cfg)
+    : impl_(std::make_unique<Impl>(validated(cfg))), cfg_(std::move(cfg)) {}
 
 Gateway::~Gateway() { stop(); }
 
@@ -240,12 +269,23 @@ void Gateway::Impl::engine_loop(std::atomic<bool>& running, GatewayStats& stats,
 // without reading could fill both rings and stall both threads for good.
 // So a full inbound ring just leaves the remaining Commands in the
 // connection's read buffer, and they are pushed on a later iteration.
+//
+// Memory per connection is bounded on both sides: the read buffer by
+// kMaxReadBuffer, the write buffer by GatewayConfig::max_write_buffer (a client
+// that would exceed it is disconnected as a slow consumer).
 // ---------------------------------------------------------------------------
 void Gateway::Impl::network_loop(std::atomic<bool>& running, GatewayStats& stats) {
     std::unordered_map<ConnId, Connection> conns;
     ConnId next_conn = 1;
     std::vector<pollfd> fds;
     char tmp[64 * 1024];
+
+    // Read a client's commands only while there is room to buffer them and its
+    // own replies aren't piling up. A client that pipelines without reading is
+    // then slowed down by TCP instead of growing its write buffer to the limit.
+    const auto wants_input = [this](const Connection& c) {
+        return c.rbuf.size() < kMaxReadBuffer && c.unsent() < read_pause_threshold;
+    };
 
     while (running.load(std::memory_order_relaxed)) {
         fds.clear();
@@ -257,7 +297,7 @@ void Gateway::Impl::network_loop(std::atomic<bool>& running, GatewayStats& stats
             pending_input = pending_input || c.has_pending_commands();
             if (c.dead) continue;  // kept only until its pending Commands are handed over
             short ev = 0;
-            if (c.rbuf.size() < kMaxReadBuffer) ev |= POLLIN;  // full: let TCP push back
+            if (wants_input(c)) ev |= POLLIN;  // otherwise let TCP push back
             if (c.wpos < c.wbuf.size()) ev |= POLLOUT;
             c.poll_idx = fds.size();
             fds.push_back({c.fd, ev, 0});
@@ -292,7 +332,7 @@ void Gateway::Impl::network_loop(std::atomic<bool>& running, GatewayStats& stats
         for (auto& [id, c] : conns) {
             const bool readable =
                 c.poll_idx != kNotPolled && (fds[c.poll_idx].revents & (POLLIN | POLLERR | POLLHUP));
-            if (readable) {
+            if (readable && wants_input(c)) {
                 while (c.rbuf.size() < kMaxReadBuffer) {
                     const std::size_t room = std::min(sizeof tmp, kMaxReadBuffer - c.rbuf.size());
                     const ssize_t n = ::recv(c.fd, tmp, room, 0);
@@ -321,8 +361,21 @@ void Gateway::Impl::network_loop(std::atomic<bool>& running, GatewayStats& stats
         while (outbound.try_pop(out)) {
             auto it = conns.find(out.conn);
             if (it == conns.end() || it->second.dead) continue;  // client gone
+            Connection& c = it->second;
+            if (c.unsent() + sizeof(Event) > max_write_buffer) {
+                // Slow consumer: the client isn't reading fast enough to keep up
+                // with events it can't throttle (fills on its resting orders).
+                // Drop it rather than buffer without limit. Commands it sent
+                // that haven't reached the engine yet are discarded with it.
+                c.dead = true;
+                c.rbuf.clear();
+                c.wbuf.clear();
+                c.wpos = 0;
+                stats.slow_consumer_disconnects.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
             const char* p = reinterpret_cast<const char*>(&out.ev);
-            it->second.wbuf.insert(it->second.wbuf.end(), p, p + sizeof(Event));
+            c.wbuf.insert(c.wbuf.end(), p, p + sizeof(Event));
         }
         // 5. Flush write buffers.
         for (auto& [id, c] : conns) {
@@ -339,6 +392,11 @@ void Gateway::Impl::network_loop(std::atomic<bool>& running, GatewayStats& stats
             }
             if (c.wpos == c.wbuf.size()) {
                 c.wbuf.clear();
+                c.wpos = 0;
+            } else if (c.wpos >= kCompactThreshold && c.wpos * 2 >= c.wbuf.size()) {
+                // Drop the sent prefix so a client that is always a little
+                // behind doesn't keep its whole history in memory.
+                c.wbuf.erase(c.wbuf.begin(), c.wbuf.begin() + static_cast<std::ptrdiff_t>(c.wpos));
                 c.wpos = 0;
             }
         }

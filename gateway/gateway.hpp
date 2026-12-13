@@ -33,7 +33,13 @@ struct GatewayConfig {
     std::uint16_t port{9000};          // 0 = pick a free port (used by tests)
     std::size_t num_symbols{4};
     std::size_t max_orders{1u << 20};
-    std::size_t ring_capacity{1u << 16};
+    std::size_t ring_capacity{1u << 16};  // power of two >= 2
+    // Per-connection cap on events queued but not yet accepted by the kernel.
+    // A client whose backlog would pass it is disconnected as a slow consumer.
+    // At a quarter of it, the gateway stops reading that client's commands
+    // until it catches up, so a client that pipelines without reading is
+    // slowed down rather than dropped.
+    std::size_t max_write_buffer{64u << 20};
     bool busy_spin{false};             // true = engine thread never sleeps (lowest latency, 100% CPU)
     std::string journal_path;          // empty = no journaling
 };
@@ -43,10 +49,13 @@ struct GatewayStats {
     std::atomic<std::uint64_t> events_out{0};
     std::atomic<std::uint64_t> connections{0};
     std::atomic<std::uint64_t> ownership_rejects{0};
+    std::atomic<std::uint64_t> slow_consumer_disconnects{0};
 };
 
 class Gateway {
 public:
+    // Throws std::invalid_argument, with a message naming the field, if cfg is
+    // out of range.
     explicit Gateway(GatewayConfig cfg);
     ~Gateway();
     Gateway(const Gateway&) = delete;

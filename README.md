@@ -16,7 +16,7 @@ A single-threaded, deterministic matching engine for **limit, market, IOC and FO
 
 | Tests | Result |
 |---|---|
-| GoogleTest cases | **158**, including 51 differential-fuzz runs |
+| GoogleTest cases | **161**, including 51 differential-fuzz runs |
 | Builds | GCC 13 and Clang 18 Release, plus ASan + UBSan; all pass |
 
 <sub>Measured by CI on a GitHub-hosted `ubuntu-24.04` runner (4 vCPU, shared, no CPU pinning), GCC 13.3, Release build, at commit `018a5fe`. Shared runners are noisy, so expect some variation between runs. Every CI run re-measures these numbers and uploads them as the `benchmark-results` artifact. Full output is in [Benchmarks](#8-benchmarks).</sub>
@@ -62,7 +62,7 @@ An exchange's matching engine keeps the **order book**: every outstanding buy (b
 git clone https://github.com/nasarwaljatin/OrderFlow.git && cd OrderFlow
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-ctest --test-dir build --output-on-failure -j      # 158 tests
+ctest --test-dir build --output-on-failure -j      # 161 tests
 ```
 
 CMake options:
@@ -98,7 +98,7 @@ Or run `scripts/demo.sh`, which builds the project, runs all of the above, and r
 
 | Binary | Flags (defaults) |
 |---|---|
-| `orderflow_server` | `--port` (9000), `--symbols` (4), `--max-orders` (1048576), `--ring` (65536, must be a power of two), `--journal PATH` (off), `--busy-spin` |
+| `orderflow_server` | `--port` (9000), `--symbols` (4, at most 65536), `--max-orders` (1048576), `--ring` (65536, a power of two), `--max-write-buffer` (67108864 bytes per client, at least 65536), `--journal PATH` (off), `--busy-spin`. Exits with code 2 and a usage message on an invalid value. |
 | `orderflow_client` | `--host` (127.0.0.1), `--port` (9000), `--orders` (100000), `--window` (64), `--seed` (7), `--symbols` (4), `--id-offset` (0) |
 | `orderflow_replay` | `FILE`, `--symbols` (4), `--max-orders` (1048576). Use the same values as the server that wrote the journal. |
 | `orderflow_gen` | `--out` (workload.ofj), `--orders` (10000000), `--seed` (42), `--symbols` (4) |
@@ -206,6 +206,8 @@ Replaying the journal rebuilds the same book and the same engine event stream. `
 * If the inbound ring is full, the network thread keeps the remaining commands in that connection's read buffer and tries again on its next loop. It never waits for the ring, because it is also the only thread that drains the outbound ring.
 * Each connection's read buffer is capped at 64 KiB. At the cap the network thread stops reading that socket, so the kernel buffers fill and TCP flow control pushes back on the client.
 * If the outbound ring is full, the engine waits for the network thread, which keeps draining it.
+* Each connection's queue of unsent events is capped by `--max-write-buffer` (64 MiB by default). Once a client's unsent events pass a quarter of the cap, the gateway stops reading that client's commands until it catches up. A client that pipelines without reading is therefore slowed down by TCP rather than dropped.
+* Fills on a client's resting orders are caused by other clients, so pausing reads can't slow them down. If they would push a client's queue past the full cap, the gateway disconnects that client as a slow consumer and counts it in `slow_consumer_disconnects`. The client's resting orders stay on the book.
 * After 10,000 consecutive idle polls, the engine thread sleeps 50 µs between polls. With `--busy-spin` it never sleeps, which gives the lowest latency at the cost of 100% of one core.
 
 ---
@@ -277,7 +279,7 @@ ctest --test-dir build --output-on-failure      # or: ./build/orderflow_tests --
 | `ObjectPool` | 7 | allocator correctness under churn |
 | `SpscRing` | 8 | FIFO order, wrap-around, full/empty, a **2-thread stress test with 2M items** |
 | `Journal` + `Workload` | 9 | round-trip, corruption detection, **replay determinism**, rebuilt book matches the live one |
-| `GatewayTest` + `GatewayBackpressure` | 7 | real TCP: acks, trades reaching both sides, ownership checks, split frames, pipelining, a 20k-command burst through 64-slot rings without stalling |
+| `GatewayTest` + `GatewayBackpressure` + `GatewayConfigValidation` | 10 | real TCP: acks, trades reaching both sides, ownership checks, split frames, pipelining, a 20k-command burst through 64-slot rings without stalling, a client that reads late being slowed rather than dropped, a slow consumer being disconnected, and rejection of invalid settings |
 | `DifferentialFuzz` + `DifferentialFuzzLong` | 51 | 50 seeds × 5k commands, plus one 100k-command run, against `ReferenceEngine` |
 
 **Differential fuzzing** is the most valuable test here. `tests/reference_book.hpp` is a deliberately naive engine: one flat vector, with the best order found by linear scan, simple enough to check by eye. Random adversarial command streams go to both engines: a tight price band (constant crossing), every order type, zero quantities, bad prices, unknown symbols, duplicate ids and cancels of dead ids. After every command, the two event streams must be identical. Deliberately breaking the cancel-unlink code makes all 51 fuzz tests fail.
@@ -397,10 +399,8 @@ docker run --rm -v orderflow-data:/home/orderflow --entrypoint orderflow_replay 
 * **No authentication or encryption.** Anyone who can reach the port can trade.
 * **One order-id space for all clients.** A client that reuses another client's live id gets `DuplicateId`, which also reveals that the id is live. Use `--id-offset` to keep clients apart.
 * **Orders outlive their connection.** When a client disconnects, its resting orders stay on the book, and nobody can cancel them. There is no cancel-on-disconnect.
-* **Unbounded write buffers.** Events for a client that never reads pile up in server memory.
 * **Limited durability.** The journal is flushed to the OS after each batch but never `fsync`ed, so a machine crash can lose the latest commands. A record cut short by a crash makes `orderflow_replay` stop with a "truncated journal record" error instead of replaying everything before it. The journal does not record which connection sent each command, so replay restores the book but not order ownership.
 * **Some heap allocation on the hot path.** The order index (`std::unordered_map`) allocates a node for each resting order, and the price-level maps (`std::map`) allocate a node for each new level.
-* **No startup check on `--ring`.** A value that isn't a power of two aborts the server at startup with an uncaught exception instead of a usage message.
 * **Linux only.** The gateway and client use POSIX sockets and `MSG_NOSIGNAL`.
 
 ---
@@ -408,7 +408,7 @@ docker run --rm -v orderflow-data:/home/orderflow --entrypoint orderflow_replay 
 ## 12. Roadmap
 * **Flat price-level array**: replace `std::map` with `levels[price - base]` plus a best-price cursor, for O(1) adds and no allocation for new levels.
 * **Open-addressing order index**: replace `std::unordered_map` with a pre-sized flat hash table, for no allocation per order.
-* **Gateway hardening**: bounded write buffers that disconnect slow consumers, cancel-on-disconnect, per-client id namespaces, and authentication.
+* **Gateway hardening**: cancel-on-disconnect, per-client id namespaces, and authentication.
 * **Durability**: a configurable `fsync` policy, sequence numbers, and replay that recovers everything up to a torn final record.
 * **Snapshots**: periodically serialise the book, so replay can start from a snapshot instead of from zero.
 * **Market-data feed**: publish top-of-book or L2 depth updates over UDP multicast.
