@@ -10,7 +10,7 @@ A single-threaded, deterministic matching engine for **limit, market, IOC and FO
 | Latency per command, p50 / p99 / p99.9 | **~150 ns / ~0.85 µs / ~1.4 µs** |
 | Add + cancel (Google Benchmark) | 68 ns per pair → ~30 M ops/sec |
 | SPSC ring push + pop (single-thread micro-benchmark) | 7.9 ns |
-| Tests | **157 GoogleTest cases** (incl. 51 differential-fuzz runs), clean under ASan + UBSan |
+| Tests | **158 GoogleTest cases** (incl. 51 differential-fuzz runs), clean under ASan + UBSan |
 
 <sub>Measured on a shared 2-vCPU Intel Xeon @ 2.10 GHz cloud VM, GCC 13, `-O3`, no CPU pinning. About a third of the replayed commands are rejected (mostly cancels of already-filled orders), which matches real order flow. Every CI run re-measures these on a GitHub runner and uploads the results as the `benchmark-results` artifact.</sub>
 
@@ -56,7 +56,7 @@ This project builds that core the way trading firms build theirs:
 git clone https://github.com/nasarwaljatin/OrderFlow.git && cd OrderFlow
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-cd build && ctest --output-on-failure -j      # 157 tests
+cd build && ctest --output-on-failure -j      # 158 tests
 ```
 
 CMake options:
@@ -182,8 +182,9 @@ Every `Order` slot is allocated once at startup. Free slots form a singly linked
 The engine is a pure function of its input sequence, and it never reads clocks or random numbers. The gateway appends every accepted `Command` to a binary journal (16-byte header, then 32-byte records). Replaying the journal rebuilds the exact same book and the same event stream. `orderflow_replay` prints an FNV-1a hash of the full event stream, so two replays (or two machines) can be compared with one line.
 
 ### 5.5 Threading model and back-pressure
-* If the inbound ring is full, the network thread stops pulling commands until the engine catches up, and TCP flow control pushes back on the client.
-* If the outbound ring is full, the engine waits for the network thread.
+* If the inbound ring is full, the network thread keeps the remaining commands in that connection's read buffer and tries again on its next loop. It never waits for the ring, because it is also the only thread that drains the outbound ring.
+* Each connection's read buffer is capped at 64 KiB. At the cap the network thread stops reading that socket, so the kernel buffers fill and TCP flow control pushes back on the client.
+* If the outbound ring is full, the engine waits for the network thread, which keeps draining it.
 * When idle, the engine thread spins briefly, then sleeps 50 µs. With `--busy-spin` it never sleeps, which gives the lowest latency at the cost of 100% of one core. Real trading systems busy-spin on an isolated core.
 
 ---
@@ -237,7 +238,7 @@ ctest --output-on-failure            # or: ./build/orderflow_tests --gtest_brief
 | `ObjectPool` | 7 | allocator correctness under churn |
 | `SpscRing` | 8 | FIFO, wrap-around, full/empty, a **2-thread stress test with 2M items** |
 | `Journal` + `Workload` | 9 | round-trip, corruption detection, **replay determinism**, rebuilt book matches the live one |
-| `GatewayTest` | 6 | real TCP: acks, trades reaching both sides, ownership checks, split frames, pipelining |
+| `GatewayTest` + `GatewayBackpressure` | 7 | real TCP: acks, trades reaching both sides, ownership checks, split frames, pipelining, a 20k-command burst through 64-slot rings without stalling |
 | `DifferentialFuzz` | 51 | 50 seeds × 5k commands + one 100k-command run against `ReferenceEngine` |
 
 **Differential fuzzing** is the most valuable test here. `tests/reference_book.hpp` is a deliberately naive engine: one flat vector, best order found by linear scan, simple enough to check by eye. Random adversarial command streams go to both engines: a tight price band (constant crossing), every order type, zero quantities, bad prices, unknown symbols, duplicate ids, and cancels of dead ids. After every single command, the event streams must be identical.

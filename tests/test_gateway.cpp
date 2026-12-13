@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #include "gateway.hpp"
@@ -30,6 +31,22 @@ public:
     bool connected() const { return connected_; }
 
     void send(const Command& c) { ASSERT_EQ(::send(fd_, &c, sizeof c, 0), static_cast<ssize_t>(sizeof c)); }
+
+    // Blocking send of a whole buffer. Safe to call from a second thread while
+    // another thread is in read(): it touches only the socket.
+    bool send_all(const void* data, std::size_t len) {
+        const char* p = static_cast<const char*>(data);
+        while (len > 0) {
+            const ssize_t n = ::send(fd_, p, len, MSG_NOSIGNAL);
+            if (n <= 0) return false;
+            p += n;
+            len -= static_cast<std::size_t>(n);
+        }
+        return true;
+    }
+
+    // Unblocks a send_all() stuck on a server that stopped reading.
+    void shutdown() { ::shutdown(fd_, SHUT_RDWR); }
 
     // Reads exactly `n` events (or fewer on timeout).
     std::vector<Event> read(std::size_t n, int timeout_ms = 2000) {
@@ -149,4 +166,50 @@ TEST_F(GatewayTest, ManyOrdersPipelined) {
     const auto ev = c.read(kN);
     ASSERT_EQ(ev.size(), static_cast<std::size_t>(kN));
     for (int i = 0; i < kN; ++i) EXPECT_EQ(ev[static_cast<std::size_t>(i)].id, static_cast<OrderId>(i + 1));
+}
+
+// Regression test. A client that sends far more Commands than both rings can
+// hold, without reading any replies, used to stall the gateway for good: the
+// network thread waited for room in the full inbound ring while the engine
+// thread waited for room in the full outbound ring, which only the network
+// thread drains. Tiny rings make a 20k-command burst overflow both many times.
+TEST(GatewayBackpressure, BurstLargerThanBothRingsDoesNotStall) {
+    GatewayConfig cfg;
+    cfg.port = 0;
+    cfg.num_symbols = 1;
+    cfg.max_orders = 1024;
+    cfg.ring_capacity = 64;
+    Gateway gw(cfg);
+    gw.start();
+
+    // IOC buys on an empty book: each one gives exactly two events
+    // (Accepted, then Cancelled with IocRemainder) and never rests.
+    constexpr std::size_t kN = 20'000;
+    std::vector<Command> burst;
+    burst.reserve(kN);
+    for (std::size_t i = 0; i < kN; ++i)
+        burst.push_back(Command::new_order(0, i + 1, Side::Buy, OrderType::IOC, 100, 1));
+
+    TcpClient c(gw.port());
+    ASSERT_TRUE(c.connected());
+    // Send from a second thread so a stalled server cannot block the test itself.
+    bool sent_ok = false;
+    std::thread sender([&] { sent_ok = c.send_all(burst.data(), burst.size() * sizeof(Command)); });
+
+    const auto ev = c.read(2 * kN);
+    c.shutdown();  // frees the sender if the server stopped reading
+    sender.join();
+    gw.stop();
+
+    EXPECT_TRUE(sent_ok);
+    ASSERT_EQ(ev.size(), 2 * kN) << "gateway stalled after " << ev.size() << " events";
+    for (std::size_t i = 0; i < kN; ++i) {
+        const Event& acc = ev[2 * i];
+        const Event& cxl = ev[2 * i + 1];
+        ASSERT_EQ(acc.type, EventType::Accepted);
+        ASSERT_EQ(acc.id, i + 1);
+        ASSERT_EQ(cxl.type, EventType::Cancelled);
+        ASSERT_EQ(cxl.reason, Reason::IocRemainder);
+        ASSERT_EQ(cxl.id, i + 1);
+    }
 }
