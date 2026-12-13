@@ -22,7 +22,9 @@ namespace {
 class TcpClient {
 public:
     // rcvbuf > 0 shrinks the socket's receive buffer, so the server's
-    // write buffer fills sooner when this client doesn't read.
+    // write buffer fills sooner when this client doesn't read. Keep it above
+    // the loopback segment size (~64 KiB): smaller windows stall on
+    // delayed-ACK timers and make bulk reads very slow.
     explicit TcpClient(std::uint16_t port, int rcvbuf = 0) {
         fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
         if (rcvbuf > 0) ::setsockopt(fd_, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
@@ -273,7 +275,7 @@ TEST(GatewayBackpressure, ClientThatReadsLateIsSlowedNotDropped) {
     for (std::size_t i = 0; i < kN; ++i)
         burst.push_back(Command::new_order(0, i + 1, Side::Buy, OrderType::IOC, 100, 1));
 
-    TcpClient c(gw.port(), 4096);
+    TcpClient c(gw.port(), 64 * 1024);
     ASSERT_TRUE(c.connected());
     bool sent_ok = false;
     std::thread sender([&] { sent_ok = c.send_all(burst.data(), burst.size() * sizeof(Command)); });
@@ -313,7 +315,7 @@ TEST(GatewayBackpressure, SlowConsumerIsDisconnected) {
     constexpr std::size_t kRounds = kMakerOrders / kTakerQty;
 
     // 1. The maker rests 300k one-lot asks, reading every acknowledgement.
-    TcpClient maker(gw.port(), 4096);
+    TcpClient maker(gw.port(), 64 * 1024);
     ASSERT_TRUE(maker.connected());
     std::vector<Command> asks;
     asks.reserve(kMakerOrders);
