@@ -8,6 +8,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -80,12 +81,24 @@ private:
     std::atomic<bool>& running_;
 };
 
+// Per-connection cap on bytes read but not yet handed to the engine. Once a
+// connection reaches it, the network thread stops reading from that socket, so
+// the kernel buffers fill and TCP flow control slows the client down.
+constexpr std::size_t kMaxReadBuffer = 64 * 1024;
+constexpr std::size_t kNotPolled = static_cast<std::size_t>(-1);
+
 struct Connection {
     int fd{-1};
     std::vector<char> rbuf;
     std::vector<char> wbuf;
     std::size_t wpos{0};
+    std::size_t poll_idx{kNotPolled};  // index into this iteration's pollfd array
     bool dead{false};
+
+    // Complete Commands that arrived but did not fit in the inbound ring yet.
+    [[nodiscard]] bool has_pending_commands() const noexcept {
+        return rbuf.size() >= sizeof(Command);
+    }
 };
 
 }  // namespace
@@ -220,27 +233,39 @@ void Gateway::Impl::engine_loop(std::atomic<bool>& running, GatewayStats& stats,
 
 // ---------------------------------------------------------------------------
 // Network thread: accept, read Commands, write Events. Never touches the engine.
+//
+// This thread must never wait on the inbound ring. The engine thread waits
+// when the outbound ring is full, and only this thread drains that ring. If
+// this thread also waited for inbound space, a client sending a large burst
+// without reading could fill both rings and stall both threads for good.
+// So a full inbound ring just leaves the remaining Commands in the
+// connection's read buffer, and they are pushed on a later iteration.
 // ---------------------------------------------------------------------------
 void Gateway::Impl::network_loop(std::atomic<bool>& running, GatewayStats& stats) {
     std::unordered_map<ConnId, Connection> conns;
     ConnId next_conn = 1;
     std::vector<pollfd> fds;
-    std::vector<ConnId> fd_owner;
     char tmp[64 * 1024];
 
     while (running.load(std::memory_order_relaxed)) {
         fds.clear();
-        fd_owner.clear();
         fds.push_back({listen_fd, POLLIN, 0});
         fds.push_back({wake_pipe[0], POLLIN, 0});
+        bool pending_input = false;
         for (auto& [id, c] : conns) {
-            short ev = POLLIN;
+            c.poll_idx = kNotPolled;
+            pending_input = pending_input || c.has_pending_commands();
+            if (c.dead) continue;  // kept only until its pending Commands are handed over
+            short ev = 0;
+            if (c.rbuf.size() < kMaxReadBuffer) ev |= POLLIN;  // full: let TCP push back
             if (c.wpos < c.wbuf.size()) ev |= POLLOUT;
+            c.poll_idx = fds.size();
             fds.push_back({c.fd, ev, 0});
-            fd_owner.push_back(id);
         }
 
-        const int timeout_ms = outbound.size_approx() > 0 ? 0 : 100;
+        // Events waiting: don't sleep. Commands waiting for ring space: the
+        // engine's wake-up byte normally ends the poll; 1 ms is a fallback.
+        const int timeout_ms = outbound.size_approx() > 0 ? 0 : (pending_input ? 1 : 100);
         if (::poll(fds.data(), static_cast<nfds_t>(fds.size()), timeout_ms) < 0 && errno != EINTR)
             break;
 
@@ -263,30 +288,31 @@ void Gateway::Impl::network_loop(std::atomic<bool>& running, GatewayStats& stats
             while (::read(wake_pipe[0], tmp, sizeof tmp) > 0) {
             }
         }
-        // 3. Read Commands from clients.
-        for (std::size_t i = 2; i < fds.size(); ++i) {
-            if (!(fds[i].revents & (POLLIN | POLLERR | POLLHUP))) continue;
-            const ConnId id = fd_owner[i - 2];
-            Connection& c = conns[id];
-            for (;;) {
-                const ssize_t n = ::recv(c.fd, tmp, sizeof tmp, 0);
-                if (n > 0) {
-                    c.rbuf.insert(c.rbuf.end(), tmp, tmp + n);
-                    continue;
+        // 3. Read Commands from clients and hand as many as fit to the engine.
+        for (auto& [id, c] : conns) {
+            const bool readable =
+                c.poll_idx != kNotPolled && (fds[c.poll_idx].revents & (POLLIN | POLLERR | POLLHUP));
+            if (readable) {
+                while (c.rbuf.size() < kMaxReadBuffer) {
+                    const std::size_t room = std::min(sizeof tmp, kMaxReadBuffer - c.rbuf.size());
+                    const ssize_t n = ::recv(c.fd, tmp, room, 0);
+                    if (n > 0) {
+                        c.rbuf.insert(c.rbuf.end(), tmp, tmp + n);
+                        continue;
+                    }
+                    if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+                        c.dead = true;
+                    break;
                 }
-                if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) c.dead = true;
-                break;
             }
-            // Frame complete 32-byte Commands; keep any partial tail for next time.
+            // Frame complete 32-byte Commands. Stop at the first one the ring
+            // can't take, and keep it (and any partial tail) for next time.
             std::size_t off = 0;
             while (c.rbuf.size() - off >= sizeof(Command)) {
                 Inbound in{id, 0, {}};
                 std::memcpy(&in.cmd, c.rbuf.data() + off, sizeof(Command));
+                if (!inbound.try_push(in)) break;  // ring full: never wait here
                 off += sizeof(Command);
-                while (!inbound.try_push(in)) {
-                    if (!running.load(std::memory_order_relaxed)) return;
-                    std::this_thread::yield();
-                }
             }
             c.rbuf.erase(c.rbuf.begin(), c.rbuf.begin() + static_cast<std::ptrdiff_t>(off));
         }
@@ -294,12 +320,13 @@ void Gateway::Impl::network_loop(std::atomic<bool>& running, GatewayStats& stats
         Outbound out{};
         while (outbound.try_pop(out)) {
             auto it = conns.find(out.conn);
-            if (it == conns.end()) continue;  // client already disconnected
+            if (it == conns.end() || it->second.dead) continue;  // client gone
             const char* p = reinterpret_cast<const char*>(&out.ev);
             it->second.wbuf.insert(it->second.wbuf.end(), p, p + sizeof(Event));
         }
         // 5. Flush write buffers.
         for (auto& [id, c] : conns) {
+            if (c.dead) continue;
             while (c.wpos < c.wbuf.size()) {
                 const ssize_t n = ::send(c.fd, c.wbuf.data() + c.wpos, c.wbuf.size() - c.wpos,
                                          MSG_NOSIGNAL);
@@ -315,9 +342,10 @@ void Gateway::Impl::network_loop(std::atomic<bool>& running, GatewayStats& stats
                 c.wpos = 0;
             }
         }
-        // 6. Reap closed connections. (Their resting orders stay on the book.)
+        // 6. Reap closed connections once every Command they sent has reached
+        //    the engine. (Their resting orders stay on the book.)
         for (auto it = conns.begin(); it != conns.end();) {
-            if (it->second.dead) {
+            if (it->second.dead && !it->second.has_pending_commands()) {
                 ::close(it->second.fd);
                 it = conns.erase(it);
             } else {
