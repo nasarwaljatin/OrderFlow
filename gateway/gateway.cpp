@@ -44,12 +44,18 @@ void set_nonblocking(int fd) {
         throw std::runtime_error(std::string("fcntl: ") + std::strerror(errno));
 }
 
+// Writes one byte to the self-pipe so the network thread leaves poll().
+void wake(int fd) {
+    const char b = 1;
+    [[maybe_unused]] auto n = ::write(fd, &b, 1);  // non-blocking; a full pipe is already a wake-up
+}
+
 // Routes engine events to the right connection(s). Runs on the engine thread.
 class RoutingSink final : public EventSink {
 public:
     RoutingSink(SpscRing<Outbound>& out, std::unordered_map<OrderId, ConnId>& owners,
-                std::vector<OrderId>& touched_makers, std::atomic<bool>& running)
-        : out_(out), owners_(owners), touched_(touched_makers), running_(running) {}
+                std::vector<OrderId>& touched_makers, std::atomic<bool>& running, int wake_fd)
+        : out_(out), owners_(owners), touched_(touched_makers), running_(running), wake_fd_(wake_fd) {}
 
     ConnId current_conn{0};
     std::uint64_t pushed{0};
@@ -67,10 +73,17 @@ public:
 private:
     void push(ConnId c, const Event& e) {
         const Outbound msg{c, 0, e};
-        // Back-pressure: if the network thread is behind, wait for it.
-        while (!out_.try_push(msg)) {
-            if (!running_.load(std::memory_order_relaxed)) return;
-            std::this_thread::yield();
+        if (!out_.try_push(msg)) {
+            // Back-pressure: the network thread is behind, so wait for it. Wake
+            // it first: it is otherwise woken only at the end of a batch, and a
+            // single command (a large sweep) can produce more events than the
+            // ring holds. Without this it could sleep its full poll timeout
+            // while this thread waits for room.
+            wake(wake_fd_);
+            while (!out_.try_push(msg)) {
+                if (!running_.load(std::memory_order_relaxed)) return;
+                std::this_thread::yield();
+            }
         }
         ++pushed;
     }
@@ -79,6 +92,7 @@ private:
     std::unordered_map<OrderId, ConnId>& owners_;
     std::vector<OrderId>& touched_;
     std::atomic<bool>& running_;
+    int wake_fd_;
 };
 
 // Per-connection cap on bytes read but not yet handed to the engine. Once a
@@ -180,10 +194,7 @@ void Gateway::start() {
 
 void Gateway::stop() {
     if (!running_.exchange(false)) return;
-    if (impl_->wake_pipe[1] >= 0) {
-        const char b = 1;
-        [[maybe_unused]] auto n = ::write(impl_->wake_pipe[1], &b, 1);
-    }
+    if (impl_->wake_pipe[1] >= 0) wake(impl_->wake_pipe[1]);
     if (engine_thread_.joinable()) engine_thread_.join();
     if (network_thread_.joinable()) network_thread_.join();
     if (impl_->listen_fd >= 0) ::close(impl_->listen_fd);
@@ -204,7 +215,7 @@ void Gateway::Impl::engine_loop(std::atomic<bool>& running, GatewayStats& stats,
     std::vector<OrderId> touched;
     touched.reserve(1024);
 
-    RoutingSink sink(outbound, owners, touched, running);
+    RoutingSink sink(outbound, owners, touched, running, wake_pipe[1]);
     MatchingEngine engine(EngineConfig{cfg.num_symbols, cfg.max_orders}, sink);
     std::unique_ptr<JournalWriter> journal;
     if (!cfg.journal_path.empty()) journal = std::make_unique<JournalWriter>(cfg.journal_path);
@@ -251,8 +262,7 @@ void Gateway::Impl::engine_loop(std::atomic<bool>& running, GatewayStats& stats,
             if (journal) journal->flush();
             stats.commands_in.store(engine.commands_processed(), std::memory_order_relaxed);
             stats.events_out.store(sink.pushed, std::memory_order_relaxed);
-            const char b = 1;
-            [[maybe_unused]] auto n = ::write(wake_pipe[1], &b, 1);  // wake network thread
+            wake(wake_pipe[1]);  // replies are ready: wake the network thread
             idle = 0;
         } else if (!cfg.busy_spin && ++idle > 10'000) {
             std::this_thread::sleep_for(std::chrono::microseconds(50));
