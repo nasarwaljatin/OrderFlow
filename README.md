@@ -132,7 +132,7 @@ The image build runs the whole test suite. If any test fails, no image is produc
 
 * **The engine thread owns all trading state.** It never touches a socket and never shares data through a mutex: its only links to the network thread are two lock-free rings. With `--journal`, it also does buffered file writes and calls `fflush` after each batch.
 * **The network thread owns all sockets.** It splits each TCP byte stream into 32-byte frames, pushes `Command`s into the inbound ring, and moves `Event`s from the outbound ring into per-client write buffers.
-* **Self-pipe wakeup.** After the engine pushes a batch of events, it writes 1 byte to a pipe that the network thread `poll()`s on. Replies therefore go out immediately instead of waiting for a poll timeout.
+* **Self-pipe wakeup.** After the engine pushes a batch of events, and whenever it finds the outbound ring full, it writes 1 byte to a pipe that the network thread `poll()`s on. Replies therefore go out immediately instead of waiting for a poll timeout, even when one command (a large sweep) produces more events than the ring holds.
 * **Ownership.** The gateway records which connection submitted each live order. Trades are sent to *both* counterparties. A cancel for an order that another client owns is rejected with `UnknownOrder`, the same answer as for an id that doesn't exist.
 
 The matching code (`OrderBook`, `MatchingEngine`) has no threads and does no I/O, so it can be unit-tested, fuzzed and benchmarked on its own. The `orderflow_core` library also contains the journal reader and writer, which do file I/O but are only used when you call them.
