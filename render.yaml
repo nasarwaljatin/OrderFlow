@@ -1,0 +1,12 @@
+# Render Blueprint for the live web demo (free plan).
+# On render.com: New > Blueprint, pick this repository, and apply.
+# Every push to main redeploys it.
+services:
+  - type: web
+    name: orderflow-demo
+    runtime: docker
+    plan: free
+    dockerfilePath: ./web/Dockerfile
+    dockerContext: .
+    healthCheckPath: /healthz
+    autoDeploy: true
