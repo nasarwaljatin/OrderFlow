@@ -2,6 +2,8 @@
 
 A single-threaded, deterministic matching engine for **limit, market, IOC and FOK** orders. It has a price-time-priority order book, a pre-allocated order pool, O(1) cancels, an event-sourced journal with deterministic replay, and a TCP gateway that feeds the engine through **lock-free SPSC ring buffers**.
 
+A [live web demo](#101-live-web-demo) puts a browser in front of it: a live order book where you can place orders and watch the engine match them.
+
 [![CI](https://github.com/nasarwaljatin/OrderFlow/actions/workflows/ci.yml/badge.svg)](https://github.com/nasarwaljatin/OrderFlow/actions)
 
 | Engine, 10M-command synthetic replay on one core | Result |
@@ -352,16 +354,42 @@ OrderFlow/
 ├── tools/                   # client.cpp (load + RTT), gen_workload.cpp, replay.cpp
 ├── tests/                   # 8 test files + reference_book.hpp + test_helpers.hpp
 ├── bench/                   # bench_engine.cpp (Google Benchmark), latency_bench.cpp
+├── web/                     # live web demo: bridge.py, static/ page, Dockerfile, smoke_test.py
 ├── scripts/demo.sh          # build, run server + client, replay the journal twice
 ├── Dockerfile, docker-compose.yml
-└── .github/workflows/ci.yml # gcc + clang, sanitizers, benchmarks, docker, GHCR publish
+├── render.yaml              # Render Blueprint for the web demo
+└── .github/workflows/ci.yml # gcc + clang, sanitizers, benchmarks, docker, web demo, GHCR publish
 ```
 
 ---
 
 ## 10. Deployment
 
-The server speaks a raw 32-byte binary protocol over TCP, so it needs a host that exposes a plain TCP port, such as a small VM. HTTP-only platforms won't work.
+### 10.1 Live web demo
+
+`web/` holds a page with a live order book, a price chart and a trade tape, where visitors can place limit, IOC, FOK and market orders.
+
+```
+browser ──WebSocket, JSON──▶ web/bridge.py ──TCP, 32-byte commands──▶ orderflow_server
+```
+
+* The bridge (Python, aiohttp) starts `orderflow_server` in the same container and keeps one TCP connection to it. Every order goes through that connection: the visitors' and those of the simulated market makers and traders that keep the book moving. The gateway reports each order's events to the connection that owns it, so this one connection sees every event, and the bridge rebuilds the depth on the page from them. All matching happens in the engine.
+* Visitors are limited to 5 orders a second, 20 resting orders, quantities up to 10,000 and limit prices within 20% of the market. A visitor's resting orders are cancelled when they close the page.
+* The round-trip figure on the page includes Python and the WebSocket hop. It is not a measure of the engine.
+
+**Run it locally:**
+```bash
+docker build -f web/Dockerfile -t orderflow-web .
+docker run --rm -p 8080:8080 orderflow-web      # then open http://localhost:8080
+```
+
+**Deploy it on Render's free plan.** `render.yaml` is a Render Blueprint. On render.com, choose **New → Blueprint**, pick this repository and apply. Render builds `web/Dockerfile`, serves the page over HTTPS, and redeploys on every push to `main`. A free instance sleeps after 15 minutes without visitors and takes about a minute to wake, and the book starts empty after each wake: nothing is stored.
+
+CI's **Web demo** job builds the image and runs `web/smoke_test.py` inside it against the real server. The test checks that quotes and trades appear, a limit order rests and cancels, an IOC order fills, a price far from the market is refused, a visitor's orders are cancelled when they disconnect, and the container stops cleanly on `SIGTERM`.
+
+### 10.2 Raw TCP server on a VM
+
+The server speaks a raw 32-byte binary protocol over TCP, so serving it directly needs a host that exposes a plain TCP port, such as a small VM. HTTP-only platforms won't work for this.
 
 **Image.** Every push to `main` that passes the GCC, Clang and sanitizer jobs publishes `ghcr.io/nasarwaljatin/orderflow:latest` (and `:<commit-sha>`) to GitHub Container Registry. The image is public, so no login is needed to pull it. Building the image runs the full test suite, so every published image has passed it.
 

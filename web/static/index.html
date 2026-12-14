@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OrderFlow live: a C++20 matching engine</title>
+<meta name="description" content="Live order book running on OrderFlow, a C++20 limit order book and matching engine. Place orders and watch them match.">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <span class="mark" aria-hidden="true"></span>
+    <div>
+      <h1>OrderFlow <span class="live" id="conn">connecting</span></h1>
+      <p class="sub">A C++20 matching engine, running live. Every order on this page is matched by it.</p>
+    </div>
+  </div>
+  <nav class="symbols" id="symbols" aria-label="Symbols"></nav>
+  <a class="gh" href="https://github.com/nasarwaljatin/OrderFlow" target="_blank" rel="noopener">Source on GitHub</a>
+</header>
+
+<main class="grid">
+  <section class="panel book" aria-labelledby="book-h">
+    <div class="panel-h"><h2 id="book-h">Order book</h2><span class="hint">Click a price to use it</span></div>
+    <div class="ladder-head"><span>Price</span><span>Size</span><span>Orders</span></div>
+    <div class="ladder asks" id="asks"></div>
+    <div class="spread" id="spread">–</div>
+    <div class="ladder bids" id="bids"></div>
+  </section>
+
+  <section class="panel chart-panel" aria-labelledby="chart-h">
+    <div class="panel-h">
+      <h2 id="chart-h"><span id="sym-name">–</span> <span class="price" id="last">–</span> <span class="chg" id="chg"></span></h2>
+      <dl class="ohlc">
+        <div><dt>High</dt><dd id="high">–</dd></div>
+        <div><dt>Low</dt><dd id="low">–</dd></div>
+        <div><dt>Volume</dt><dd id="vol">–</dd></div>
+        <div><dt>Trades</dt><dd id="ntrades">–</dd></div>
+      </dl>
+    </div>
+    <canvas id="chart" height="260" aria-label="Price over the last ten minutes" role="img"></canvas>
+    <div class="tabs" role="tablist">
+      <button role="tab" aria-selected="true" data-tab="orders">Your orders <span id="n-open">0</span></button>
+      <button role="tab" aria-selected="false" data-tab="activity">Your activity</button>
+      <button class="link" id="cancel-all" type="button">Cancel all</button>
+    </div>
+    <div class="tab-body" id="tab-orders">
+      <table class="list"><thead><tr><th>Symbol</th><th>Side</th><th class="r">Price</th><th class="r">Filled</th><th class="r">Left</th><th></th></tr></thead>
+        <tbody id="orders"></tbody></table>
+      <p class="empty" id="orders-empty">No resting orders. Place a limit order away from the market and it will wait here.</p>
+    </div>
+    <div class="tab-body" id="tab-activity" hidden>
+      <ol class="activity" id="activity"></ol>
+      <p class="empty" id="activity-empty">Nothing yet.</p>
+    </div>
+  </section>
+
+  <section class="panel ticket" aria-labelledby="ticket-h">
+    <div class="panel-h"><h2 id="ticket-h">Place an order</h2></div>
+    <form id="ticket" autocomplete="off">
+      <div class="side" role="radiogroup" aria-label="Side">
+        <label><input type="radio" name="side" value="buy" checked><span>Buy</span></label>
+        <label><input type="radio" name="side" value="sell"><span>Sell</span></label>
+      </div>
+      <label class="field">Type
+        <select name="kind">
+          <option value="limit">Limit: rest any unfilled part</option>
+          <option value="ioc">IOC: fill what you can now, cancel the rest</option>
+          <option value="fok">FOK: fill all now or nothing</option>
+          <option value="market">Market: any price</option>
+        </select>
+      </label>
+      <label class="field" id="price-field">Price
+        <input name="price" inputmode="decimal" placeholder="100.00">
+      </label>
+      <label class="field">Quantity
+        <input name="qty" inputmode="numeric" value="100">
+      </label>
+      <button class="submit buy" id="submit" type="submit">Buy ALPHA</button>
+      <p class="msg" id="msg" role="status" aria-live="polite"></p>
+    </form>
+    <div class="panel-h tape-h"><h2>Trades</h2></div>
+    <div class="tape-head"><span>Price</span><span>Size</span><span>Time</span></div>
+    <ol class="tape" id="tape"></ol>
+  </section>
+</main>
+
+<footer class="foot">
+  <dl class="stats">
+    <div><dt>Commands sent</dt><dd id="s-cmd">–</dd></div>
+    <div><dt>Engine events</dt><dd id="s-evt">–</dd></div>
+    <div><dt>Resting orders</dt><dd id="s-rest">–</dd></div>
+    <div><dt>Viewers</dt><dd id="s-view">–</dd></div>
+    <div><dt>Round trip from web bridge</dt><dd id="s-rtt">–</dd></div>
+  </dl>
+  <div class="about">
+    <p><strong>How this works.</strong> Your browser talks to a small Python bridge over a WebSocket. The bridge sends each order as a 32-byte binary command over TCP to <code>orderflow_server</code>, the C++ gateway and matching engine, and rebuilds this book from the events it sends back. Simulated market makers and traders keep the book moving; they use the same connection and get no special treatment. Your resting orders are cancelled when you close the page.</p>
+    <p><strong>Speed.</strong> The round trip above includes Python and the network hop, so it says little about the engine. Measured on a GitHub Actions runner, the engine alone processes about 10.7 million commands a second, with a median of 100&nbsp;ns per command and a 99th percentile of 410&nbsp;ns. Details are in the README.</p>
+    <p class="fine">Demo prices and fictional symbols. Nothing here is real money or a real market.</p>
+  </div>
+</footer>
+<script src="/static/app.js"></script>
+</body>
+</html>

@@ -69,6 +69,24 @@ jobs:
       - name: Build image (runs the test suite inside)
         run: docker build -t orderflow:ci .
 
+  web-demo:
+    name: Web demo
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the web image (server + bridge + page)
+        run: docker build -f web/Dockerfile -t orderflow-web:ci .
+      - name: Run it and check it end to end against the real server
+        run: |
+          docker run -d --name web -p 8080:8080 orderflow-web:ci
+          docker exec web python3 /app/smoke_test.py || { docker logs web; exit 1; }
+      - name: Shuts down cleanly on SIGTERM
+        run: |
+          docker stop web
+          code=$(docker wait web)
+          docker logs web
+          test "$code" = 0
+
   publish:
     name: Publish image to GHCR
     runs-on: ubuntu-24.04
