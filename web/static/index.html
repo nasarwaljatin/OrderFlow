@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>OrderFlow live: a C++20 matching engine</title>
 <meta name="description" content="Live order book running on OrderFlow, a C++20 limit order book and matching engine. Place orders and watch them match.">
+<meta name="theme-color" content="#050505">
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
@@ -16,8 +17,8 @@
       <p class="sub">A C++20 matching engine, running live. Every order on this page is matched by it.</p>
     </div>
   </div>
-  <nav class="symbols" id="symbols" aria-label="Symbols"></nav>
-  <a class="gh" href="https://github.com/nasarwaljatin/OrderFlow" target="_blank" rel="noopener">Source on GitHub</a>
+  <nav class="symbols glass" id="symbols" aria-label="Symbols"></nav>
+  <a class="gh" href="https://github.com/nasarwaljatin/OrderFlow" target="_blank" rel="noopener">Source on GitHub ↗</a>
 </header>
 
 <main class="grid">
@@ -27,11 +28,12 @@
     <div class="ladder asks" id="asks"></div>
     <div class="spread" id="spread">–</div>
     <div class="ladder bids" id="bids"></div>
+    <div class="legend" aria-hidden="true"><span><i class="b"></i>Bids</span><span><i class="a"></i>Asks</span></div>
   </section>
 
   <section class="panel chart-panel" aria-labelledby="chart-h">
     <div class="panel-h">
-      <h2 id="chart-h"><span id="sym-name">–</span> <span class="price" id="last">–</span> <span class="chg" id="chg"></span></h2>
+      <div class="quote" id="chart-h"><span class="sym" id="sym-name">–</span> <span class="price" id="last">–</span> <span class="chg" id="chg"></span></div>
       <dl class="ohlc">
         <div><dt>High</dt><dd id="high">–</dd></div>
         <div><dt>Low</dt><dd id="low">–</dd></div>

@@ -115,12 +115,15 @@
     return ((b.last - b.first) / b.first) * 100;
   }
 
+  // The page is black and white, so direction is carried by a glyph, not a colour.
+  const fmtChg = (c) => `${c >= 0 ? "▴ +" : "▾ −"}${Math.abs(c).toFixed(2)}%`;
+
   function renderSymbols() {
     state.books.forEach((b, i) => {
       const el = $(`sym-${i}`);
       if (!el) return;
       const c = change(b);
-      el.textContent = `${fmtPx(b.last)} ${c == null ? "" : (c >= 0 ? "+" : "") + c.toFixed(2) + "%"}`;
+      el.textContent = `${fmtPx(b.last)}${c == null ? "" : "  " + fmtChg(c)}`;
       el.className = c == null ? "" : c >= 0 ? "up" : "down";
     });
   }
@@ -132,7 +135,7 @@
     $("last").textContent = fmtPx(b.last);
     const c = change(b);
     const chg = $("chg");
-    chg.textContent = c == null ? "" : `${c >= 0 ? "+" : ""}${c.toFixed(2)}% since start`;
+    chg.textContent = c == null ? "" : `${fmtChg(c)} since start`;
     chg.className = "chg " + (c == null ? "" : c >= 0 ? "up" : "down");
     $("high").textContent = fmtPx(b.high);
     $("low").textContent = fmtPx(b.low);
@@ -154,7 +157,9 @@
     // The page's CSP forbids inline style attributes, so set widths through the DOM.
     document.querySelectorAll(".ladder .bar").forEach((bar) => { bar.style.width = bar.dataset.w + "%"; });
     const bid = b.bids[0] && b.bids[0][0], ask = b.asks[0] && b.asks[0][0];
-    $("spread").textContent = bid && ask ? `Spread ${fmtPx(ask - bid)}  ·  Mid ${fmtPx((ask + bid) / 2)}` : "One side of the book is empty";
+    $("spread").innerHTML = bid && ask
+      ? `<span>Spread ${fmtPx(ask - bid)}</span><span>Mid ${fmtPx((ask + bid) / 2)}</span>`
+      : "<span>One side of the book is empty</span>";
   }
 
   for (const id of ["asks", "bids"]) {
@@ -197,7 +202,7 @@
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
     const css = getComputedStyle(document.documentElement);
-    const muted = css.getPropertyValue("--muted").trim(), line = css.getPropertyValue("--line").trim();
+    const muted = css.getPropertyValue("--dim").trim(), line = css.getPropertyValue("--grid").trim();
     if (pts.length < 2) {
       ctx.fillStyle = muted;
       ctx.font = "13px system-ui, sans-serif";
@@ -214,31 +219,46 @@
     const y = (p) => padT + (1 - (p - lo) / (hi - lo)) * (h - padT - padB);
 
     ctx.strokeStyle = line; ctx.lineWidth = 1;
-    ctx.fillStyle = muted; ctx.font = "11px " + css.getPropertyValue("--mono");
+    ctx.fillStyle = muted; ctx.font = "10.5px " + css.getPropertyValue("--mono");
     ctx.textBaseline = "middle";
+    ctx.setLineDash([2, 4]);
     for (let i = 0; i <= 4; i++) {
       const p = lo + ((hi - lo) * i) / 4, yy = Math.round(y(p)) + 0.5;
       ctx.beginPath(); ctx.moveTo(padL, yy); ctx.lineTo(w - padR, yy); ctx.stroke();
       ctx.fillText(fmtPx(p), w - padR + 8, yy);
     }
+    ctx.setLineDash([]);
     ctx.textBaseline = "alphabetic";
     ctx.fillText(clock(t0), padL, h - 6);
     const endLabel = clock(t1);
     ctx.fillText(endLabel, w - padR - ctx.measureText(endLabel).width, h - 6);
 
-    const up = pts[pts.length - 1][1] >= pts[0][1];
-    const color = css.getPropertyValue(up ? "--buy" : "--sell").trim();
+    // Opening price as a faint reference line.
+    const y0 = Math.round(y(pts[0][1])) + 0.5;
+    ctx.strokeStyle = "rgba(255,255,255,0.18)";
+    ctx.beginPath(); ctx.moveTo(padL, y0); ctx.lineTo(w - padR, y0); ctx.stroke();
+
+    const color = css.getPropertyValue("--chart").trim() || "#f4f4f4";
     ctx.beginPath();
     pts.forEach(([t, p], i) => (i ? ctx.lineTo(x(t), y(p)) : ctx.moveTo(x(t), y(p))));
-    ctx.strokeStyle = color; ctx.lineWidth = 1.6; ctx.lineJoin = "round"; ctx.stroke();
+    ctx.strokeStyle = color; ctx.lineWidth = 1.4; ctx.lineJoin = "round"; ctx.stroke();
     ctx.lineTo(x(t1), h - padB); ctx.lineTo(x(t0), h - padB); ctx.closePath();
     const g = ctx.createLinearGradient(0, padT, 0, h - padB);
-    g.addColorStop(0, color + "33"); g.addColorStop(1, color + "00");
+    g.addColorStop(0, "rgba(255,255,255,0.16)"); g.addColorStop(1, "rgba(255,255,255,0)");
     ctx.fillStyle = g; ctx.fill();
 
+    // Last price: a ring on the line and a filled tag on the axis.
     const [, lp] = pts[pts.length - 1];
+    const lx = x(t1), ly = y(lp);
+    ctx.fillStyle = "rgba(255,255,255,0.18)";
+    ctx.beginPath(); ctx.arc(lx, ly, 7, 0, Math.PI * 2); ctx.fill();
     ctx.fillStyle = color;
-    ctx.beginPath(); ctx.arc(x(t1), y(lp), 3, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(lx, ly, 3, 0, Math.PI * 2); ctx.fill();
+    const tag = fmtPx(lp), tw = ctx.measureText(tag).width + 10;
+    ctx.fillRect(w - padR + 3, ly - 9, tw, 18);
+    ctx.fillStyle = "#000"; ctx.textBaseline = "middle";
+    ctx.fillText(tag, w - padR + 8, ly + 0.5);
+    ctx.textBaseline = "alphabetic";
   }
   window.addEventListener("resize", drawChart);
 
